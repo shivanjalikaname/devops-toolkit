@@ -38,6 +38,7 @@ Every tool here is:
 | [ssh_users](ansible/roles/ssh_users) | Ansible | Manage admin users from inventory: exclusive authorized_keys, visudo-validated sudo drop-ins, lock or remove leavers, drift report; refuses to offboard its own connection user |
 | [remote-state-bootstrap](terraform/remote-state-bootstrap) | Terraform / AWS | Versioned, encrypted, TLS-only S3 state bucket with optional DynamoDB locking; emits a ready-to-paste backend block |
 | [node-alerts.rules.yml](monitoring/prometheus/node-alerts.rules.yml) | Monitoring / Prometheus | node_exporter alert rules: availability, CPU steal, memory/OOM, disk fill prediction, inodes, read-only FS, clock skew, conntrack |
+| [kubernetes-alerts.rules.yml](monitoring/prometheus/kubernetes-alerts.rules.yml) | Monitoring / Kubernetes | kube-state-metrics and cAdvisor alert rules: crash loops, OOMKills, image pulls, stuck rollouts, failed Jobs and missed CronJobs, memory-near-limit, PVC fill prediction, node conditions, API server 5xx; Job pods and in-progress rollouts excluded to cut noise |
 | [monitoring-stack](docker/monitoring-stack) | Docker / Prometheus | Hardened single-host Prometheus + Alertmanager + node_exporter compose stack; loads this repo's alert rules, file-based target discovery, dead man's switch heartbeat |
 
 ## Quick start

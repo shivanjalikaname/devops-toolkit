@@ -1,0 +1,310 @@
+# Prometheus alert rules for Kubernetes workloads, capacity and cluster health.
+#
+# Companion to node-alerts.rules.yml: that file watches the machines, this one
+# watches what Kubernetes is doing with them. Alerts are scoped to things an
+# on-call engineer can act on; pure informational noise is labelled severity=info
+# so Alertmanager can route it to a channel instead of a pager.
+#
+# Requires:
+#   - kube-state-metrics, scraped under job="kube-state-metrics"
+#   - kubelet / cAdvisor metrics (container_*, kubelet_volume_stats_*)
+#   - apiserver metrics for the KubeApiServer* rules (absent on some managed
+#     control planes; those rules then simply never fire)
+#
+# Usage:
+#   rule_files:
+#     - /etc/prometheus/rules/kubernetes-alerts.rules.yml
+#
+#   promtool check rules kubernetes-alerts.rules.yml
+#
+#   With kube-prometheus-stack, wrap the `groups:` block in a PrometheusRule
+#   object instead and disable the chart's overlapping default rules.
+#
+# Multi-cluster: if one Prometheus/Thanos sees several clusters, add `cluster`
+# to every `by (...)` / `on (...)` clause, otherwise series from different
+# clusters with the same namespace/pod names will be joined together.
+#
+# Triage: ../../kubernetes/pod-triage.sh -n <namespace> gives the last
+# termination reason and previous logs for most of the workload alerts below.
+
+groups:
+  - name: kubernetes-scrape
+    rules:
+      # Without kube-state-metrics almost every rule in this file goes silent
+      # instead of firing, so this one is critical on purpose.
+      - alert: KubeStateMetricsDown
+        expr: absent(up{job="kube-state-metrics"} == 1)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "kube-state-metrics is not being scraped"
+          description: "No healthy kube-state-metrics target for 5 minutes. Kubernetes workload alerts are blind until this is fixed."
+
+  - name: kubernetes-workloads
+    rules:
+      - alert: KubePodCrashLooping
+        expr: |
+          max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}[5m]) >= 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is crash looping"
+          description: "Container has been in CrashLoopBackOff for 15 minutes. Check previous logs: kubectl -n {{ $labels.namespace }} logs {{ $labels.pod }} -c {{ $labels.container }} --previous"
+
+      - alert: KubeContainerOOMKilled
+        expr: |
+          (increase(kube_pod_container_status_restarts_total[15m]) > 0)
+          and on (namespace, pod, container)
+          (kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1)
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) was OOMKilled"
+          description: "Container restarted in the last 15 minutes after hitting its memory limit. Raise the limit or find the leak; repeated OOMs will turn into CrashLoopBackOff."
+
+      - alert: KubeContainerImagePullFailing
+        expr: |
+          max by (namespace, pod, container) (
+            kube_pod_container_status_waiting_reason{reason=~"ErrImagePull|ImagePullBackOff|InvalidImageName"}
+          ) == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} cannot pull its image"
+          description: "Container {{ $labels.container }} has been unable to pull its image for 10 minutes. Usual causes: wrong tag, deleted image, expired registry credentials or registry rate limiting."
+
+      # Job pods are excluded: a Pending/Failed Job pod is the Job's problem and
+      # is covered by KubeJobFailed.
+      - alert: KubePodNotReady
+        expr: |
+          sum by (namespace, pod) (
+            max by (namespace, pod) (kube_pod_status_phase{phase=~"Pending|Unknown|Failed"})
+            * on (namespace, pod) group_left (owner_kind)
+            topk by (namespace, pod) (1, max by (namespace, pod, owner_kind) (kube_pod_owner{owner_kind!="Job"}))
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} has not been running for 15 minutes"
+          description: "Pod is stuck in Pending, Unknown or Failed. Check events: kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }}"
+
+      # Only fires when the rollout has also stopped making progress, so normal
+      # rolling updates and HPA scale-ups don't trip it.
+      - alert: KubeDeploymentReplicasMismatch
+        expr: |
+          (
+            kube_deployment_spec_replicas
+            > kube_deployment_status_replicas_available
+          )
+          and on (namespace, deployment)
+          (changes(kube_deployment_status_replicas_updated[10m]) == 0)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Deployment {{ $labels.namespace }}/{{ $labels.deployment }} is missing replicas"
+          description: "Fewer replicas are available than requested and nothing has changed for 15 minutes."
+
+      - alert: KubeDeploymentRolloutStuck
+        expr: |
+          kube_deployment_status_condition{condition="Progressing", status="false"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rollout of {{ $labels.namespace }}/{{ $labels.deployment }} exceeded its progress deadline"
+          description: "The Deployment controller has given up on the rollout (progressDeadlineSeconds). Inspect with kubectl -n {{ $labels.namespace }} rollout status deploy/{{ $labels.deployment }} and roll back if needed."
+
+      - alert: KubeStatefulSetReplicasMismatch
+        expr: |
+          (
+            kube_statefulset_status_replicas_ready
+            != kube_statefulset_replicas
+          )
+          and on (namespace, statefulset)
+          (changes(kube_statefulset_status_replicas_updated[10m]) == 0)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "StatefulSet {{ $labels.namespace }}/{{ $labels.statefulset }} is missing ready replicas"
+          description: "Ready replicas do not match the desired count and the rollout has not moved for 15 minutes. StatefulSets roll one pod at a time, so a single stuck pod blocks the rest."
+
+      - alert: KubeDaemonSetNotFullyScheduled
+        expr: |
+          (
+            kube_daemonset_status_desired_number_scheduled
+            - kube_daemonset_status_current_number_scheduled
+          ) > 0
+          or
+          kube_daemonset_status_number_unavailable > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DaemonSet {{ $labels.namespace }}/{{ $labels.daemonset }} is not running on every node"
+          description: "{{ $value }} node(s) are missing an available pod. Often a taint without a matching toleration, or a node with no room left for the pod's requests."
+
+      - alert: KubeHpaMaxedOut
+        expr: |
+          (
+            kube_horizontalpodautoscaler_status_current_replicas
+            >= kube_horizontalpodautoscaler_spec_max_replicas
+          )
+          and on (namespace, horizontalpodautoscaler)
+          (kube_horizontalpodautoscaler_spec_max_replicas > kube_horizontalpodautoscaler_spec_min_replicas)
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "HPA {{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} is pinned at max replicas"
+          description: "The autoscaler has been at its ceiling for 30 minutes and cannot add capacity. Raise maxReplicas or look at why load went up."
+
+  - name: kubernetes-jobs
+    rules:
+      - alert: KubeJobFailed
+        expr: kube_job_status_failed > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Job {{ $labels.namespace }}/{{ $labels.job_name }} failed"
+          description: "The Job has failed pods. The alert clears when the Job is deleted or cleaned up by ttlSecondsAfterFinished / CronJob history limits."
+
+      # next_schedule_time stays in the past when the controller stops creating
+      # runs (concurrencyPolicy: Forbid with a hung job, missed startingDeadline,
+      # controller issues). Suspended CronJobs are ignored.
+      - alert: KubeCronJobMissedSchedule
+        expr: |
+          (time() - kube_cronjob_next_schedule_time > 3600)
+          and on (namespace, cronjob)
+          (kube_cronjob_spec_suspend == 0)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CronJob {{ $labels.namespace }}/{{ $labels.cronjob }} missed its schedule"
+          description: "A scheduled run is more than an hour overdue. Look for a previous Job still running under concurrencyPolicy Forbid."
+
+  - name: kubernetes-resources
+    rules:
+      - alert: KubeContainerMemoryNearLimit
+        expr: |
+          max by (namespace, pod, container) (container_memory_working_set_bytes{container!="", image!=""})
+          / on (namespace, pod, container)
+          max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})
+          > 0.9
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is at {{ $value | humanizePercentage }} of its memory limit"
+          description: "Working set has been above 90% of the limit for 15 minutes; an OOMKill is likely soon."
+
+      # Throttling hurts latency long before CPU usage looks high. Info only:
+      # removing CPU limits is often the right answer, and that is a team call.
+      - alert: KubeContainerCpuThrottled
+        expr: |
+          sum by (namespace, pod, container) (increase(container_cpu_cfs_throttled_periods_total{container!=""}[5m]))
+          / on (namespace, pod, container)
+          sum by (namespace, pod, container) (increase(container_cpu_cfs_periods_total{container!=""}[5m]))
+          > 0.25
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is CPU throttled"
+          description: "{{ $value | humanizePercentage }} of CFS periods were throttled over the last 15 minutes."
+
+      - alert: KubeQuotaAlmostFull
+        expr: |
+          kube_resourcequota{type="used"}
+          / ignoring (type)
+          (kube_resourcequota{type="hard"} > 0)
+          > 0.9
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Quota {{ $labels.resourcequota }} in {{ $labels.namespace }} is {{ $value | humanizePercentage }} used for {{ $labels.resource }}"
+          description: "New pods or PVCs in this namespace will be rejected once the quota is exhausted."
+
+      - alert: KubePersistentVolumeFillingUp
+        expr: |
+          (
+            kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.15
+          )
+          and
+          (predict_linear(kubelet_volume_stats_available_bytes[6h], 24 * 3600) < 0)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} will fill within 24h"
+          description: "Less than 15% free and the 6h trend reaches zero within a day."
+
+      - alert: KubePersistentVolumeCritical
+        expr: |
+          kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.03
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is almost full"
+          description: "Only {{ $value | humanizePercentage }} free. Expand the volume (if the StorageClass allows it) or free space now."
+
+      - alert: KubePersistentVolumeClaimPending
+        expr: kube_persistentvolumeclaim_status_phase{phase="Pending"} == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is still Pending"
+          description: "No volume has been bound for 15 minutes. Check the StorageClass, provisioner logs and zone constraints (WaitForFirstConsumer binds only once a pod is scheduled)."
+
+  - name: kubernetes-cluster
+    rules:
+      - alert: KubeNodeNotReady
+        expr: kube_node_status_condition{condition="Ready", status="true"} == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node {{ $labels.node }} is NotReady"
+          description: "The kubelet has not reported Ready for 10 minutes. Pods will be evicted once the taint-based eviction timeout passes."
+
+      - alert: KubeNodePressure
+        expr: |
+          kube_node_status_condition{condition=~"MemoryPressure|DiskPressure|PIDPressure", status="true"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node {{ $labels.node }} reports {{ $labels.condition }}"
+          description: "The kubelet is under {{ $labels.condition }} and may start evicting pods."
+
+      # A cordon left behind after maintenance quietly shrinks the cluster.
+      - alert: KubeNodeCordonedTooLong
+        expr: kube_node_spec_unschedulable == 1
+        for: 4h
+        labels:
+          severity: info
+        annotations:
+          summary: "Node {{ $labels.node }} has been cordoned for over 4 hours"
+          description: "Uncordon it (kubectl uncordon {{ $labels.node }}) or remove it if the maintenance is finished."
+
+      - alert: KubeApiServerErrorsHigh
+        expr: |
+          sum by (job) (rate(apiserver_request_total{code=~"5.."}[5m]))
+          / sum by (job) (rate(apiserver_request_total[5m]))
+          > 0.03
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API server is returning {{ $value | humanizePercentage }} 5xx responses"
+          description: "More than 3% of API requests have failed for 10 minutes. Controllers, deployments and kubectl will misbehave."
