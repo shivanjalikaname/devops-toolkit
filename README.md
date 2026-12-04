@@ -21,6 +21,7 @@ Every tool here is:
 | [cron-wrap.sh](bash/cron-wrap.sh) | Bash | Wrap any cron job with an overlap lock, timeout, per-job log and webhook alert on failure |
 | [git-branch-cleanup.sh](bash/git-branch-cleanup.sh) | Bash / Git | Report and prune merged branches locally or on a remote, including squash merges; protected patterns, stale-branch report, dry run by default |
 | [semver-bump.sh](bash/semver-bump.sh) | Bash / Git | Next semantic version from Conventional Commits since the last tag, grouped changelog, pre-release counters (`-rc.N`), prefixed monorepo tags; optional annotated tag and push |
+| [redis-memory-report.sh](bash/redis-memory-report.sh) | Bash / Redis | Memory health of a Redis/Valkey instance: usage vs maxmemory, eviction-policy risk (noeviction, volatile-* with few TTLs), evictions, fragmentation; optional SCAN-sampled breakdown by key prefix; password via env only |
 | [pod-triage.sh](kubernetes/pod-triage.sh) | Kubernetes | One-shot view of crashing, pending and flapping pods with last termination reason and previous logs |
 | [kube-switch.sh](kubernetes/kube-switch.sh) | Kubernetes | Switch context/namespace by unique substring, jump back with `-`, verify the namespace exists, prod banner with typed confirmation; per-shell mode via a minified kubeconfig |
 | [k8s_resource_audit.py](python/k8s_resource_audit.py) | Python / Kubernetes | Audit CPU/memory requests and limits on workload templates: missing requests, no memory limit, inverted or oversized limits; LimitRange-aware, JSON output |
