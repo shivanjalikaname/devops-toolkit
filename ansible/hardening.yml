@@ -1,0 +1,452 @@
+---
+# Baseline hardening for Debian/Ubuntu and RHEL-family servers.
+#
+# Covers the boring 80%: sshd policy, kernel/network sysctls, unused kernel
+# modules, core dumps, automatic security updates, legacy client packages,
+# persistent journald and (opt-in) a host firewall. Everything goes into
+# drop-in files owned by this playbook, so it can be reverted by deleting
+# them and it does not fight distro or cloud-init defaults on upgrade.
+#
+#   ansible-playbook -i inventory ansible/hardening.yml --check --diff   # preview
+#   ansible-playbook -i inventory ansible/hardening.yml --limit staging
+#   ansible-playbook -i inventory ansible/hardening.yml --tags sshd,sysctl
+#   ansible-playbook -i inventory ansible/hardening.yml -e hardening_firewall=true
+#
+# Tags: preflight, sshd, sysctl, modules, coredumps, updates, packages,
+#       journald, firewall
+#
+# Lockout guards:
+#   - Refuses to disable SSH password auth when the play itself connects with
+#     a password, or when the connecting user has no authorized_keys (override
+#     with hardening_skip_key_check=true if you use certs/AuthorizedKeysCommand).
+#   - The sshd drop-in is checked with `sshd -t` and rolled back if invalid;
+#     sshd is reloaded, never restarted, so existing sessions survive.
+#   - Rolls out in batches and stops on the first failed host.
+#
+# Deliberately not touched: net.ipv4.ip_forward and rp_filter (break Docker,
+# Kubernetes and multi-homed hosts), IPv6 router advertisements (cloud IPv6),
+# the udf module (Azure provisioning), SELinux/AppArmor mode, PAM.
+#
+# Changing hardening_ssh_port on SELinux hosts also needs
+# `semanage port -a -t ssh_port_t -p tcp <port>`; that is left to you.
+#
+# Requires: ansible-core >= 2.14. The firewall tag also needs community.general
+# (ufw) and ansible.posix (firewalld): see requirements.yml. dnf-automatic
+# settings target the dnf4 config used by RHEL 8/9 and their rebuilds.
+
+- name: Baseline server hardening
+  hosts: "{{ hardening_hosts | default('all') }}"
+  become: true
+  serial: "{{ hardening_serial | default('20%') }}"
+  max_fail_percentage: 0
+
+  vars:
+    hardening_ssh_port: 22
+    hardening_ssh_password_auth: false
+    hardening_ssh_permit_root_login: "no"   # or "prohibit-password"
+    hardening_ssh_allow_groups: []          # empty = no AllowGroups line
+    hardening_ssh_max_auth_tries: 4
+    hardening_ssh_client_alive_interval: 300
+    hardening_ssh_client_alive_count: 2
+    hardening_ssh_x11_forwarding: false
+    hardening_ssh_agent_forwarding: false
+    hardening_ssh_tcp_forwarding: true      # bastions and port-forward workflows need it
+    hardening_skip_key_check: false
+
+    hardening_sysctl:
+      kernel.kptr_restrict: 2
+      kernel.dmesg_restrict: 1
+      kernel.yama.ptrace_scope: 1
+      kernel.randomize_va_space: 2
+      kernel.unprivileged_bpf_disabled: 1
+      net.core.bpf_jit_harden: 2
+      fs.protected_hardlinks: 1
+      fs.protected_symlinks: 1
+      fs.protected_regular: 2
+      fs.protected_fifos: 1
+      fs.suid_dumpable: 0
+      net.ipv4.tcp_syncookies: 1
+      net.ipv4.icmp_echo_ignore_broadcasts: 1
+      net.ipv4.icmp_ignore_bogus_error_responses: 1
+      net.ipv4.conf.all.accept_redirects: 0
+      net.ipv4.conf.default.accept_redirects: 0
+      net.ipv4.conf.all.secure_redirects: 0
+      net.ipv4.conf.default.secure_redirects: 0
+      net.ipv4.conf.all.send_redirects: 0
+      net.ipv4.conf.default.send_redirects: 0
+      net.ipv4.conf.all.accept_source_route: 0
+      net.ipv4.conf.default.accept_source_route: 0
+      net.ipv4.conf.all.log_martians: 1
+      net.ipv6.conf.all.accept_redirects: 0
+      net.ipv6.conf.default.accept_redirects: 0
+      net.ipv6.conf.all.accept_source_route: 0
+    hardening_sysctl_extra: {}              # merged over the defaults
+    hardening_sysctl_skip: []               # keys to leave alone on this group
+
+    hardening_blacklist_modules: [cramfs, freevxfs, hfs, hfsplus, jffs2, dccp, sctp, rds, tipc]
+    hardening_disable_usb_storage: false
+
+    hardening_auto_updates: true
+    hardening_auto_reboot: false            # reboots belong to your maintenance window
+    hardening_remove_packages:
+      Debian: [telnet, rsh-client, rsh-redone-client, talk, nis]
+      RedHat: [telnet, rsh, talk, ypbind]
+
+    hardening_journald_persistent: true
+    hardening_journald_max_use: 1G
+
+    hardening_firewall: false               # opt-in: ufw on Debian, firewalld on RHEL
+    hardening_firewall_allow_tcp: []        # extra ports, SSH is always allowed
+
+  pre_tasks:
+    - name: Check platform is supported
+      ansible.builtin.assert:
+        that: ansible_facts.os_family in ['Debian', 'RedHat']
+        fail_msg: "Unsupported OS family {{ ansible_facts.os_family }}; only Debian and RedHat families are handled."
+        quiet: true
+      tags: [always]
+
+    - name: Refuse to disable password auth over a password connection
+      ansible.builtin.assert:
+        that: >-
+          hardening_ssh_password_auth | bool
+          or (ansible_password is not defined and ansible_ssh_pass is not defined)
+        fail_msg: >-
+          This play connects with a password but would set PasswordAuthentication no.
+          Switch the inventory to key auth first, or set hardening_ssh_password_auth=true.
+        quiet: true
+      tags: [preflight, sshd]
+
+    - name: Look for keys of the connecting user
+      ansible.builtin.shell: test -s "$HOME/.ssh/authorized_keys" || test -s "$HOME/.ssh/authorized_keys2"
+      become: false
+      register: hardening_key_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - not hardening_ssh_password_auth | bool
+        - not hardening_skip_key_check | bool
+        - ansible_connection | default('ssh') not in ['local', 'docker', 'community.docker.docker']
+      tags: [preflight, sshd]
+
+    - name: Stop if the connecting user has no authorized_keys
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: the connecting user has no ~/.ssh/authorized_keys.
+          Disabling password auth could lock you out. If access uses SSH certificates
+          or AuthorizedKeysCommand, re-run with -e hardening_skip_key_check=true.
+      when:
+        - hardening_key_check is not skipped
+        - hardening_key_check.rc != 0
+      tags: [preflight, sshd]
+
+  tasks:
+    # ---------------------------------------------------------------- sshd
+    - name: Read main sshd_config
+      ansible.builtin.slurp:
+        src: /etc/ssh/sshd_config
+      register: hardening_sshd_main
+      tags: [sshd]
+
+    - name: Require drop-in support in sshd_config
+      ansible.builtin.assert:
+        that: hardening_sshd_main.content | b64decode is search('(?mi)^\s*Include\s+/etc/ssh/sshd_config\.d/')
+        fail_msg: >-
+          /etc/ssh/sshd_config has no 'Include /etc/ssh/sshd_config.d/*.conf' line
+          (OpenSSH < 8.2 or a customised file). Add it at the top, then re-run.
+        quiet: true
+      tags: [sshd]
+
+    # sshd uses the first value it sees for most keywords, and the Include sits
+    # at the top of the stock config. 10- sorts before cloud-init's 50- file,
+    # which is the one that usually turns PasswordAuthentication back on.
+    - name: Apply sshd hardening
+      tags: [sshd]
+      block:
+        - name: Write sshd drop-in
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/10-hardening.conf
+            owner: root
+            group: root
+            mode: "0600"
+            backup: true
+            content: |
+              # Managed by Ansible (devops-toolkit hardening.yml). Local edits are overwritten.
+              Port {{ hardening_ssh_port }}
+              PermitRootLogin {{ hardening_ssh_permit_root_login }}
+              PasswordAuthentication {{ 'yes' if hardening_ssh_password_auth | bool else 'no' }}
+              KbdInteractiveAuthentication no
+              PermitEmptyPasswords no
+              PubkeyAuthentication yes
+              MaxAuthTries {{ hardening_ssh_max_auth_tries }}
+              LoginGraceTime 30
+              MaxStartups 10:30:60
+              ClientAliveInterval {{ hardening_ssh_client_alive_interval }}
+              ClientAliveCountMax {{ hardening_ssh_client_alive_count }}
+              X11Forwarding {{ 'yes' if hardening_ssh_x11_forwarding | bool else 'no' }}
+              AllowAgentForwarding {{ 'yes' if hardening_ssh_agent_forwarding | bool else 'no' }}
+              AllowTcpForwarding {{ 'yes' if hardening_ssh_tcp_forwarding | bool else 'no' }}
+              PermitUserEnvironment no
+              LogLevel VERBOSE
+              {% if hardening_ssh_allow_groups | length > 0 %}
+              AllowGroups {{ hardening_ssh_allow_groups | join(' ') }}
+              {% endif %}
+          register: hardening_sshd_dropin
+          notify: Reload sshd
+
+        - name: Validate full sshd configuration
+          ansible.builtin.command: sshd -t
+          changed_when: false
+          when: hardening_sshd_dropin is changed
+      rescue:
+        - name: Restore previous sshd drop-in
+          ansible.builtin.copy:
+            src: "{{ hardening_sshd_dropin.backup_file }}"
+            dest: /etc/ssh/sshd_config.d/10-hardening.conf
+            remote_src: true
+            mode: "0600"
+          when: (hardening_sshd_dropin | default({})).backup_file is defined
+
+        - name: Remove invalid sshd drop-in
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/10-hardening.conf
+            state: absent
+          # Only when this run created the file; a failed write leaves the old one alone.
+          when:
+            - hardening_sshd_dropin is defined
+            - hardening_sshd_dropin is changed
+            - hardening_sshd_dropin.backup_file is not defined
+
+        - name: Abort after sshd validation failure
+          ansible.builtin.fail:
+            msg: "sshd -t rejected the new config on {{ inventory_hostname }}; previous state restored, sshd not reloaded."
+
+    # -------------------------------------------------------------- sysctl
+    - name: Write sysctl drop-in
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (devops-toolkit hardening.yml).
+          {% for key, value in (hardening_sysctl | combine(hardening_sysctl_extra)) | dictsort %}
+          {% if key not in hardening_sysctl_skip %}
+          {{ key }} = {{ value }}
+          {% endif %}
+          {% endfor %}
+      notify: Apply sysctl
+      tags: [sysctl]
+
+    # ------------------------------------------------------------- modules
+    - name: Disable unused kernel modules
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/90-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (devops-toolkit hardening.yml).
+          # "install ... /bin/false" also blocks loading as a dependency, unlike blacklist.
+          {% for mod in hardening_blacklist_modules + (['usb-storage'] if hardening_disable_usb_storage | bool else []) %}
+          install {{ mod }} /bin/false
+          blacklist {{ mod }}
+          {% endfor %}
+      tags: [modules]
+
+    # ----------------------------------------------------------- coredumps
+    - name: Disable core dumps for setuid and regular processes
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/90-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (devops-toolkit hardening.yml).
+          *    hard    core    0
+      tags: [coredumps]
+
+    - name: Create systemd drop-in directories
+      ansible.builtin.file:
+        path: "/etc/systemd/{{ item }}.conf.d"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [coredump, journald]
+      tags: [coredumps, journald]
+
+    - name: Stop systemd-coredump from storing dumps
+      ansible.builtin.copy:
+        dest: /etc/systemd/coredump.conf.d/90-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Coredump]
+          Storage=none
+          ProcessSizeMax=0
+      tags: [coredumps]
+
+    # ------------------------------------------------------------- updates
+    - name: Configure automatic security updates (Debian)
+      when:
+        - hardening_auto_updates | bool
+        - ansible_facts.os_family == 'Debian'
+      tags: [updates]
+      block:
+        - name: Install unattended-upgrades
+          ansible.builtin.apt:
+            name: unattended-upgrades
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+
+        - name: Enable periodic runs
+          ansible.builtin.copy:
+            dest: /etc/apt/apt.conf.d/20auto-upgrades
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              APT::Periodic::Update-Package-Lists "1";
+              APT::Periodic::Unattended-Upgrade "1";
+              APT::Periodic::AutocleanInterval "7";
+
+        # The distro's 50unattended-upgrades already limits origins to
+        # *-security; only the reboot behaviour is overridden here.
+        - name: Set reboot policy
+          ansible.builtin.copy:
+            dest: /etc/apt/apt.conf.d/52hardening-unattended
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              Unattended-Upgrade::Automatic-Reboot "{{ 'true' if hardening_auto_reboot | bool else 'false' }}";
+              Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+              Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+
+    - name: Configure automatic security updates (RHEL)
+      when:
+        - hardening_auto_updates | bool
+        - ansible_facts.os_family == 'RedHat'
+      tags: [updates]
+      block:
+        - name: Install dnf-automatic
+          ansible.builtin.dnf:
+            name: dnf-automatic
+            state: present
+
+        - name: Set dnf-automatic options
+          ansible.builtin.lineinfile:
+            path: /etc/dnf/automatic.conf
+            regexp: "^#?\\s*{{ item.option }}\\s*="
+            line: "{{ item.option }} = {{ item.value }}"
+            insertafter: '^\[commands\]'
+          loop:
+            - { option: upgrade_type, value: security }
+            - { option: apply_updates, value: "yes" }
+            - { option: reboot, value: "{{ 'when-needed' if hardening_auto_reboot | bool else 'never' }}" }
+          loop_control:
+            label: "{{ item.option }}"
+
+        - name: Enable dnf-automatic timer
+          ansible.builtin.systemd:
+            name: dnf-automatic.timer
+            enabled: true
+            state: started
+
+    # ------------------------------------------------------------ packages
+    - name: Remove legacy plaintext clients and services
+      ansible.builtin.package:
+        name: "{{ hardening_remove_packages[ansible_facts.os_family] | default([]) }}"
+        state: absent
+      tags: [packages]
+
+    # ------------------------------------------------------------ journald
+    - name: Keep the journal across reboots
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/90-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Journal]
+          Storage=persistent
+          SystemMaxUse={{ hardening_journald_max_use }}
+          Compress=yes
+      when: hardening_journald_persistent | bool
+      notify: Restart journald
+      tags: [journald]
+
+    # ------------------------------------------------------------ firewall
+    - name: Configure ufw (Debian)
+      when:
+        - hardening_firewall | bool
+        - ansible_facts.os_family == 'Debian'
+      tags: [firewall]
+      block:
+        - name: Install ufw
+          ansible.builtin.apt:
+            name: ufw
+            state: present
+
+        # Allow rules go in before the default policy flips, or the current
+        # session can be cut mid-play.
+        - name: Allow SSH and extra ports
+          community.general.ufw:
+            rule: allow
+            port: "{{ item | string }}"
+            proto: tcp
+          loop: "{{ [hardening_ssh_port] + hardening_firewall_allow_tcp }}"
+
+        - name: Enable ufw with default deny inbound
+          community.general.ufw:
+            state: enabled
+            direction: incoming
+            policy: deny
+
+    - name: Configure firewalld (RHEL)
+      when:
+        - hardening_firewall | bool
+        - ansible_facts.os_family == 'RedHat'
+      tags: [firewall]
+      block:
+        - name: Install firewalld
+          ansible.builtin.dnf:
+            name: firewalld
+            state: present
+
+        - name: Start firewalld
+          ansible.builtin.systemd:
+            name: firewalld
+            enabled: true
+            state: started
+
+        - name: Allow SSH and extra ports
+          ansible.posix.firewalld:
+            port: "{{ item }}/tcp"
+            permanent: true
+            immediate: true
+            state: enabled
+          loop: "{{ [hardening_ssh_port] + hardening_firewall_allow_tcp }}"
+
+  handlers:
+    - name: Reload sshd
+      ansible.builtin.systemd:
+        name: "{{ 'ssh' if ansible_facts.os_family == 'Debian' else 'sshd' }}"
+        state: reloaded
+
+    # Keys missing on this kernel (e.g. inside some containers) are reported
+    # by sysctl but should not fail the play.
+    - name: Apply sysctl
+      ansible.builtin.command: sysctl --system
+      register: hardening_sysctl_apply
+      changed_when: true
+      failed_when: false
+
+    - name: Restart journald
+      ansible.builtin.systemd:
+        name: systemd-journald
+        state: restarted
