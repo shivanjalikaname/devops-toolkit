@@ -1,0 +1,26 @@
+# Wildcard plus apex in one certificate. Wildcards can only be validated with
+# DNS-01, so the label routes this Certificate to the Route53 solver.
+# Issue from staging first, then change issuerRef.name to letsencrypt-prod.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-example-com
+  namespace: ingress-nginx
+  labels:
+    acme-solver: dns01
+spec:
+  secretName: wildcard-example-com-tls
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: letsencrypt-staging
+  dnsNames:
+    - example.com
+    - "*.example.com"
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    # New key on every renewal. Default since cert-manager 1.18, explicit here
+    # so older installs behave the same.
+    rotationPolicy: Always
+  revisionHistoryLimit: 3

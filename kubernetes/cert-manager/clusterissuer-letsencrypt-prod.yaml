@@ -1,0 +1,37 @@
+# Let's Encrypt production. Switch an Ingress or Certificate to this issuer only
+# after it has issued from letsencrypt-staging; failed prod orders count
+# against rate limits (5 failed validations per host per hour).
+#
+# Keep the solvers block identical to the staging issuer. The only differences
+# between the two files should be metadata.name, server and the account key secret.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    # Optional. Let's Encrypt no longer sends expiry mails, but the address is
+    # kept on the ACME account for policy and incident notices.
+    email: platform-team@example.com
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      # DNS-01 is opt-in per Certificate via a label. Required for wildcards and
+      # for hosts that are not reachable from the internet on port 80.
+      - selector:
+          matchLabels:
+            acme-solver: dns01
+        dns01:
+          route53:
+            region: us-east-1
+            # Pinning the zone skips the ListHostedZonesByName lookup and the IAM
+            # permission it needs. Remove to let cert-manager discover it.
+            hostedZoneID: Z0000000000EXAMPLE
+            # No access keys here: credentials come from the cert-manager
+            # service account (IRSA / EKS Pod Identity). See README.md.
+
+      # Fallback for everything else, including ingress-shim certificates.
+      - http01:
+          ingress:
+            ingressClassName: nginx

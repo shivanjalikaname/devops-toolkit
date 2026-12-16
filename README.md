@@ -26,6 +26,7 @@ Every tool here is:
 | [systemd-unit-gen.sh](bash/systemd-unit-gen.sh) | Bash / systemd | Generate a service (and optional timer) with restart rate limiting, DynamicUser or a named user, basic/strict sandboxing and systemd-correct quoting of `%` and `$`; runs `systemd-analyze verify` when present, idempotent install with daemon-reload and enable |
 | [pod-triage.sh](kubernetes/pod-triage.sh) | Kubernetes | One-shot view of crashing, pending and flapping pods with last termination reason and previous logs |
 | [kube-switch.sh](kubernetes/kube-switch.sh) | Kubernetes | Switch context/namespace by unique substring, jump back with `-`, verify the namespace exists, prod banner with typed confirmation; per-shell mode via a minified kubeconfig |
+| [cert-manager](kubernetes/cert-manager) | Kubernetes / cert-manager | Let's Encrypt staging and prod ClusterIssuers: HTTP-01 by default, DNS-01 (Route53, IRSA, TXT-only IAM policy) opt-in per Certificate by label; alerts on overdue renewals keyed off cert-manager's own renewal timestamp, ACME 429s and expiry |
 | [k8s_resource_audit.py](python/k8s_resource_audit.py) | Python / Kubernetes | Audit CPU/memory requests and limits on workload templates: missing requests, no memory limit, inverted or oversized limits; LimitRange-aware, JSON output |
 | [ssl_expiry_check.py](python/ssl_expiry_check.py) | Python | Parallel TLS certificate expiry check with warn/crit thresholds and JSON output |
 | [aws_orphan_finder.py](python/aws_orphan_finder.py) | Python / AWS | Multi-region report of unattached EBS volumes, idle Elastic IPs and orphaned snapshots with a monthly cost estimate; read-only, keep-tag aware, can emit a reviewable cleanup script |
@@ -78,7 +79,7 @@ Monitoring-style tools follow the Nagios convention so they slot into cron, CI a
 
 ```
 bash/                Linux hosts and CI runners
-kubernetes/          Cluster operations helpers
+kubernetes/          Cluster operations helpers and manifests
 python/              Cross-platform automation
 powershell/          Windows server automation
 terraform/           Small, reusable Terraform modules

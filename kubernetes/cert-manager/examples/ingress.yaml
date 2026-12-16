@@ -1,0 +1,27 @@
+# Ingress-shim path: cert-manager creates the Certificate from the annotation and
+# tls block. No label, so it validates over HTTP-01 through the nginx class;
+# the host must resolve to the ingress controller and port 80 must be open.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+  namespace: web
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-staging
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - app.example.com
+      secretName: app-example-com-tls
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  name: http

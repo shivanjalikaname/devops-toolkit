@@ -1,0 +1,76 @@
+# Prometheus alert rules for cert-manager.
+#
+# The point is to hear about a broken renewal weeks before the certificate
+# expires, not the day it does. Alerts key off cert-manager's own renewal
+# timestamp, so they work for 90-day ACME certs and 24h internal-CA certs alike
+# without per-duration thresholds.
+#
+# Assumptions:
+#   - cert-manager controller metrics scraped under job="cert-manager"
+#     (the default with the Helm chart's ServiceMonitor; change the `up` selector otherwise)
+#
+# Usage:
+#   rule_files:
+#     - /etc/prometheus/rules/cert-manager-alerts.rules.yml
+#
+#   promtool check rules cert-manager-alerts.rules.yml
+#
+# With prometheus-operator, wrap the `groups:` block in a PrometheusRule.
+
+groups:
+  - name: cert-manager
+    rules:
+      - alert: CertManagerAbsent
+        expr: absent(up{job="cert-manager"} == 1)
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "cert-manager controller is not being scraped"
+          description: "No healthy cert-manager target for 10 minutes. Nothing is renewing certificates and the rules below cannot fire."
+
+      - alert: CertManagerCertificateNotReady
+        expr: max by (namespace, name) (certmanager_certificate_ready_status{condition!="True"}) == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Certificate {{ $labels.namespace }}/{{ $labels.name }} is not Ready"
+          description: "Not Ready for 15 minutes. Check `kubectl describe certificate -n {{ $labels.namespace }} {{ $labels.name }}` and its CertificateRequest, Order and Challenge."
+
+      - alert: CertManagerRenewalOverdue
+        expr: (time() - certmanager_certificate_renewal_timestamp_seconds) > 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Renewal of {{ $labels.namespace }}/{{ $labels.name }} is overdue"
+          description: "The renewal time passed {{ $value | humanizeDuration }} ago and the certificate has not been reissued. The current certificate is still valid; fix the issuer or solver before it expires."
+
+      - alert: CertManagerCertificateExpiringSoon
+        expr: |
+          (certmanager_certificate_expiration_timestamp_seconds - time() < 7 * 86400)
+          and on (namespace, name)
+          ((time() - certmanager_certificate_renewal_timestamp_seconds) > 3600)
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Certificate {{ $labels.namespace }}/{{ $labels.name }} expires in under 7 days"
+          description: "Renewal is failing and the certificate expires in {{ $value | humanizeDuration }}."
+
+      - alert: CertManagerCertificateExpired
+        expr: certmanager_certificate_expiration_timestamp_seconds < time()
+        labels:
+          severity: critical
+        annotations:
+          summary: "Certificate {{ $labels.namespace }}/{{ $labels.name }} has expired"
+          description: "Clients using {{ $labels.name }} are failing TLS validation now."
+
+      - alert: CertManagerACMERateLimited
+        expr: sum by (host) (increase(certmanager_http_acme_client_request_count{status="429"}[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "ACME server {{ $labels.host }} is rate limiting cert-manager"
+          description: "{{ $value | humanize }} requests answered 429 in the last hour. Usually a Certificate stuck in a fail-retry loop; find it before the limit blocks unrelated renewals."

@@ -1,0 +1,7 @@
+# kubectl apply -k kubernetes/cert-manager
+# Examples are not included; copy them into the app's own manifests.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - clusterissuer-letsencrypt-staging.yaml
+  - clusterissuer-letsencrypt-prod.yaml
