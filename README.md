@@ -52,6 +52,7 @@ Every tool here is:
 | [vpc](terraform/vpc) | Terraform / AWS | Two-tier VPC across AZs: auto-carved public/private subnets, NAT per AZ, single or none, locked-down default SG, S3/DynamoDB gateway endpoints, CloudWatch flow logs; `terraform test` suite with a mocked provider |
 | [node-alerts.rules.yml](monitoring/prometheus/node-alerts.rules.yml) | Monitoring / Prometheus | node_exporter alert rules: availability, CPU steal, memory/OOM, disk fill prediction, inodes, read-only FS, clock skew, conntrack |
 | [kubernetes-alerts.rules.yml](monitoring/prometheus/kubernetes-alerts.rules.yml) | Monitoring / Kubernetes | kube-state-metrics and cAdvisor alert rules: crash loops, OOMKills, image pulls, stuck rollouts, failed Jobs and missed CronJobs, memory-near-limit, PVC fill prediction, node conditions, API server 5xx; Job pods and in-progress rollouts excluded to cut noise |
+| [compose_audit.py](docker/compose_audit.py) | Docker / Python | Audit a compose project as it will actually run (overrides, profiles and `.env` resolved, no daemon needed): runtime socket and host mounts, databases published past ufw, privileged and capabilities, credentials written in the file, floating tags, missing memory limits; exceptions live in the compose file and need a reason; JSON output |
 | [monitoring-stack](docker/monitoring-stack) | Docker / Prometheus | Hardened single-host Prometheus + Alertmanager + node_exporter compose stack; loads this repo's alert rules, file-based target discovery, dead man's switch heartbeat |
 
 ## Quick start
@@ -88,7 +89,7 @@ python/              Cross-platform automation
 powershell/          Windows server automation
 terraform/           Small, reusable Terraform modules
 ansible/             Playbooks and roles for fleet configuration
-docker/              Dockerfiles and compose stacks
+docker/              Compose stacks and container checks
 monitoring/          Prometheus alert rules and monitoring config
 .github/workflows/   Reusable GitHub Actions workflows
 ```
